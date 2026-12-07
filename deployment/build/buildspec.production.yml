@@ -1,0 +1,18 @@
+version: 0.2
+
+phases:
+  install:
+    commands:
+      - ENV="production"
+      - . deployment/build/install.sh
+    runtime-versions:
+      nodejs: 22
+  pre_build:
+    commands:
+      - . deployment/build/pre-build.sh
+  build:
+    commands:
+      - . deployment/build/build.sh
+  post_build:
+    commands:
+      - . deployment/build/post-build.sh

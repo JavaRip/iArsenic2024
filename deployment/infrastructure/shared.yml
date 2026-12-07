@@ -1,0 +1,71 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Resources:
+  CodebuildSourceCredential:
+    Type: AWS::CodeBuild::SourceCredential
+    Properties:
+      AuthType: PERSONAL_ACCESS_TOKEN
+      ServerType: GITHUB
+      Token: '{{resolve:secretsmanager:iarsenic-codebuild-token:SecretString:token}}'
+
+  IarsenicBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: iarsenic-bucket
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: MoveToIntelligentTiering
+            Status: Enabled
+            Transitions:
+              - StorageClass: INTELLIGENT_TIERING
+                TransitionInDays: 0
+          - Id: DeletePreviousVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 180
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins:
+              - '*'
+            AllowedMethods:
+              - GET
+              - HEAD
+              - PUT
+              - DELETE
+            AllowedHeaders:
+              - '*'
+            ExposedHeaders:
+              - Accept-Ranges
+              - Content-Length
+              - Content-Range
+            MaxAge: 3000
+      Tags:
+        - Key: Name
+          Value: iarsenic-bucket
+        - Key: owner
+          Value: Kane Swartz
+        - Key: project
+          Value: iarsenic
+        - Key: purpose
+          Value: staging and production user and model file stroage
+
+Outputs:
+  IarsenicBucketArn:
+    Description: "The ARN of the iArsenic S3 bucket"
+    Value: !GetAtt IarsenicBucket.Arn
+    Export:
+      Name: !Join [ ":", [ !Ref AWS::StackName, IarsenicBucketArn ] ]
+
+  IarsenicBucketName:
+    Description: "The name of the iArsenic S3 bucket"
+    Value: !Ref IarsenicBucket
+    Export:
+      Name: !Join [ ":", [ !Ref AWS::StackName, IarsenicBucketName ] ]
+
+  CodebuildSourceCredential:
+    Description: "The token used by codebuild to access github"
+    Value: !Ref CodebuildSourceCredential
+    Export:
+      Name: !Join [ ":", [ !Ref AWS::StackName, CodebuildSourceCredential ] ]

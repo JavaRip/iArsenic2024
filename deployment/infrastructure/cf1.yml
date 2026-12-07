@@ -1,0 +1,331 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Parameters:
+  RepoUrl:
+    Type: String
+    Description: URL to the GitHub repository
+    Default: https://github.com/accioresearch/iarsenic-app
+  EnvType:
+    Description: Environment — determines resource names to avoid conflicts
+    Type: String
+    AllowedValues:
+      - 'staging'
+      - 'production'
+  BranchName:
+    Description: Branch to deploy on push
+    Type: String
+    AllowedValues:
+      - 'main'
+      - 'develop'
+  Cf1StackName:
+    Description: Name of this stack (used as a CodeBuild env var for self-reference)
+    Type: String
+    AllowedValues:
+      - 'iarsenic-staging-cf1'
+      - 'iarsenic-production-cf1'
+  SharedStackName:
+    Description: Name of the shared stack to import credentials and bucket from
+    Type: String
+    Default: iarsenic-shared
+  Cf2StackName:
+    Description: Name of the app infrastructure stack (used as a CodeBuild env var)
+    Type: String
+    AllowedValues:
+      - 'iarsenic-staging-cf2'
+      - 'iarsenic-production-cf2'
+
+Resources:
+  CodeBuildIAMRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub iarsenic-${EnvType}-${AWS::Region}-codebuild-role
+      Tags:
+        - Key: project
+          Value: iarsenic
+        - Key: owner
+          Value: Kane Swartz
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryPowerUser
+
+  CodeBuildIAMPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub iarsenic-${EnvType}-codebuild-policy
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - codebuild:BatchGetBuilds
+              - codebuild:BatchGetProjects
+              - codebuild:CreateWebhook
+              - codebuild:DeleteWebhook
+              - codebuild:ListBuilds
+              - codebuild:StartBuild
+              - codebuild:UpdateProject
+              - codebuild:UpdateWebhook
+            Resource: '*'
+          - Effect: Allow
+            Action:
+              - logs:CreateLogGroup
+              - logs:CreateLogStream
+              - logs:DeleteLogGroup
+              - logs:PutLogEvents
+              - logs:TagResource
+            Resource: '*'
+          - Effect: Allow
+            Action:
+              - ecr:BatchCheckLayerAvailability
+              - ecr:BatchGetImage
+              - ecr:CompleteLayerUpload
+              - ecr:CreateRepository
+              - ecr:DescribeRepositories
+              - ecr:GetAuthorizationToken
+              - ecr:GetDownloadUrlForLayer
+              - ecr:InitiateLayerUpload
+              - ecr:PutImage
+              - ecr:UploadLayerPart
+            Resource: '*'
+          - Effect: Allow
+            Action:
+              - s3:DeleteObject
+              - s3:GetObject
+              - s3:ListBucket
+              - s3:PutObject
+            Resource:
+              - Fn::ImportValue: !Join [ ':', [ !Ref SharedStackName, IarsenicBucketArn ] ]
+              - !Join
+                - '/'
+                - - Fn::ImportValue: !Join [ ':', [ !Ref SharedStackName, IarsenicBucketArn ] ]
+                  - '*'
+          - Effect: Allow
+            Action:
+              - secretsmanager:CreateSecret
+              - secretsmanager:DeleteSecret
+              - secretsmanager:DescribeSecret
+              - secretsmanager:GetRandomPassword
+              - secretsmanager:GetSecretValue
+              - secretsmanager:PutSecretValue
+              - secretsmanager:TagResource
+              - secretsmanager:UntagResource
+              - secretsmanager:UpdateSecret
+            Resource: '*'
+          - Effect: Allow
+            Action:
+              - cloudformation:CreateChangeSet
+              - cloudformation:CreateStack
+              - cloudformation:DeleteChangeSet
+              - cloudformation:DescribeChangeSet
+              - cloudformation:DescribeStacks
+              - cloudformation:ExecuteChangeSet
+              - cloudformation:UpdateStack
+            Resource: '*'
+          - Effect: Allow
+            Action:
+              - iam:AttachRolePolicy
+              - iam:CreateInstanceProfile
+              - iam:CreatePolicy
+              - iam:CreateRole
+              - iam:CreateServiceLinkedRole
+              - iam:DeleteInstanceProfile
+              - iam:DeleteRole
+              - iam:DeleteRolePolicy
+              - iam:DetachRolePolicy
+              - iam:GetInstanceProfile
+              - iam:GetRole
+              - iam:GetRolePolicy
+              - iam:PassRole
+              - iam:PutRolePolicy
+              - iam:RemoveRoleFromInstanceProfile
+              - iam:TagRole
+              - iam:UpdateAssumeRolePolicy
+              - iam:UpdateRole
+            Resource: '*'
+          - Effect: Allow
+            Action:
+              - ecs:DeregisterTaskDefinition
+              - ecs:DescribeServices
+              - ecs:DescribeTaskDefinition
+              - ecs:RegisterTaskDefinition
+              - ecs:TagResource
+              - ecs:UpdateService
+            Resource: '*'
+          - Effect: Allow
+            Action:
+              - rds:AddTagsToResource
+              - rds:CreateDBInstance
+              - rds:CreateDBSubnetGroup
+              - rds:DeleteDBInstance
+              - rds:DeleteDBSubnetGroup
+              - rds:DescribeDBInstances
+              - rds:DescribeDBSubnetGroups
+              - rds:ListTagsForResource
+              - rds:ModifyDBInstance
+              - rds:ModifyDBSubnetGroup
+            Resource: '*'
+          - Effect: Allow
+            Action:
+              - elasticloadbalancing:AddTags
+              - elasticloadbalancing:CreateListener
+              - elasticloadbalancing:CreateLoadBalancer
+              - elasticloadbalancing:CreateRule
+              - elasticloadbalancing:CreateTargetGroup
+              - elasticloadbalancing:DeleteListener
+              - elasticloadbalancing:DeleteLoadBalancer
+              - elasticloadbalancing:DeleteRule
+              - elasticloadbalancing:DeleteTargetGroup
+              - elasticloadbalancing:DescribeListeners
+              - elasticloadbalancing:DescribeLoadBalancers
+              - elasticloadbalancing:DescribeRules
+              - elasticloadbalancing:DescribeTags
+              - elasticloadbalancing:DescribeTargetGroups
+              - elasticloadbalancing:DescribeTargetHealth
+              - elasticloadbalancing:ModifyListener
+              - elasticloadbalancing:ModifyLoadBalancerAttributes
+              - elasticloadbalancing:ModifyTargetGroup
+              - elasticloadbalancing:ModifyTargetGroupAttributes
+              - elasticloadbalancing:RegisterTargets
+              - elasticloadbalancing:SetSecurityGroups
+              - elasticloadbalancing:SetSubnets
+            Resource: '*'
+          - Effect: Allow
+            Action:
+              - ec2:AuthorizeSecurityGroupIngress
+              - ec2:CreateNetworkInterface
+              - ec2:CreateNetworkInterfacePermission
+              - ec2:CreateSecurityGroup
+              - ec2:CreateTags
+              - ec2:DeleteNetworkInterface
+              - ec2:DeleteSecurityGroup
+              - ec2:DescribeDhcpOptions
+              - ec2:DescribeImages
+              - ec2:DescribeInstances
+              - ec2:DescribeNetworkInterfaces
+              - ec2:DescribeSecurityGroups
+              - ec2:DescribeSubnets
+              - ec2:DescribeVpcs
+              - ec2:ModifyInstanceAttribute
+              - ec2:RevokeSecurityGroupEgress
+              - ec2:RevokeSecurityGroupIngress
+              - ec2:RunInstances
+              - ec2:StartInstances
+              - ec2:StopInstances
+              - ec2:TerminateInstances
+            Resource: '*'
+      Roles:
+        - !Ref CodeBuildIAMRole
+
+  CodeBuild:
+    DependsOn:
+      - CodeBuildIAMPolicy
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub iarsenic-${EnvType}-codebuild
+      ServiceRole: !Ref CodeBuildIAMRole
+      Tags:
+        - Key: project
+          Value: iarsenic
+        - Key: owner
+          Value: Kane Swartz
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        PrivilegedMode: true
+        Image: aws/codebuild/standard:7.0
+        EnvironmentVariables:
+          - Name: AWS_REGION
+            Type: PLAINTEXT
+            Value: !Ref AWS::Region
+          - Name: AWS_ACCOUNT
+            Type: PLAINTEXT
+            Value: !Ref AWS::AccountId
+          - Name: ENV_TYPE
+            Type: PLAINTEXT
+            Value: !Ref EnvType
+          - Name: ECR_NAME
+            Type: PLAINTEXT
+            Value: !Ref IarsenicEcr
+          - Name: BUCKET_NAME
+            Type: PLAINTEXT
+            Value:
+              Fn::ImportValue: !Join [ ':', [ !Ref SharedStackName, IarsenicBucketName ] ]
+          - Name: CF1_STACK_NAME
+            Type: PLAINTEXT
+            Value: !Ref Cf1StackName
+          - Name: CF2_STACK_NAME
+            Type: PLAINTEXT
+            Value: !Ref Cf2StackName
+          - Name: NEXT_PUBLIC_GOOGLE_CLIENT_ID
+            Type: SECRETS_MANAGER
+            Value: !Sub iarsenic-${EnvType}-google-client-id
+      Source:
+        Type: GITHUB
+        Location: !Ref RepoUrl
+        Auth:
+          Type: OAUTH
+          Resource:
+            Fn::ImportValue: !Join [ ':', [ !Ref SharedStackName, CodebuildSourceCredential ] ]
+        ReportBuildStatus: true
+        BuildSpec: !Sub deployment/build/buildspec.${EnvType}.yml
+      Triggers:
+        Webhook: true
+        FilterGroups:
+          - - Type: EVENT
+              Pattern: PUSH
+            - Type: HEAD_REF
+              Pattern: !Sub 'refs/heads/${BranchName}'
+      Artifacts:
+        Type: NO_ARTIFACTS
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Sub /aws/codebuild/iarsenic-${EnvType}-codebuild
+          StreamName: BuildStream
+      TimeoutInMinutes: 45
+
+  IarsenicEcr:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub iarsenic-${EnvType}
+      Tags:
+        - Key: project
+          Value: iarsenic
+        - Key: owner
+          Value: Kane Swartz
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Keep last 20 images; expire older ones",
+                "selection": {
+                  "tagStatus": "any",
+                  "countType": "imageCountMoreThan",
+                  "countNumber": 20
+                },
+                "action": { "type": "expire" }
+              }
+            ]
+          }
+
+Outputs:
+  IarsenicEcrArn:
+    Description: "The ARN of the iArsenic ECR repository"
+    Value: !GetAtt IarsenicEcr.Arn
+    Export:
+      Name: !Join [ ":", [ !Ref AWS::StackName, IarsenicEcrArn ] ]
+
+  IarsenicEcrName:
+    Description: "The name of the iArsenic ECR repository"
+    Value: !Ref IarsenicEcr
+    Export:
+      Name: !Join [ ":", [ !Ref AWS::StackName, IarsenicEcrName ] ]
+

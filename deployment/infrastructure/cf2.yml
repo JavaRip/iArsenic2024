@@ -1,0 +1,453 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Parameters:
+  EcrTag:
+    Type: String
+    Description: Docker image tag to deploy (set by CodeBuild)
+  EnvType:
+    Description: Environment — determines resource names to avoid conflicts
+    Type: String
+    AllowedValues:
+      - 'staging'
+      - 'production'
+  Cf1StackName:
+    Description: Name of the build infrastructure stack to import ECR from
+    Type: String
+    AllowedValues:
+      - 'iarsenic-staging-cf1'
+      - 'iarsenic-production-cf1'
+  SharedStackName:
+    Description: Name of the shared stack to import bucket from
+    Type: String
+    Default: iarsenic-shared
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC in which to deploy the load balancer and ECS tasks
+  SubnetIds:
+    Type: String
+    Description: Comma-separated list of public subnet IDs across at least two AZs for the ALB and ECS tasks
+  CertificateArn:
+    Type: String
+    Description: ACM certificate ARN for the HTTPS listener
+  EmailPassword:
+    Type: String
+    NoEcho: true
+    Description: SMTP app password for the email account (never commit the value)
+Resources:
+  # LOGGING
+
+  TaskLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ecs/iarsenic-${EnvType}
+      RetentionInDays: 30
+      Tags:
+        - Key: project
+          Value: iarsenic
+        - Key: owner
+          Value: Kane Swartz
+
+  # ECS CLUSTER
+
+  EcsCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub iarsenic-${EnvType}-cluster
+      Tags:
+        - Key: project
+          Value: iarsenic
+        - Key: owner
+          Value: Kane Swartz
+
+  # IAM — TASK EXECUTION ROLE (ECS agent: pull image, write logs, fetch secrets)
+
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub iarsenic-${EnvType}-${AWS::Region}-task-execution-role
+      Tags:
+        - Key: project
+          Value: iarsenic
+        - Key: owner
+          Value: Kane Swartz
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  TaskExecutionPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub iarsenic-${EnvType}-task-execution-policy
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - secretsmanager:GetSecretValue
+            Resource: '*'
+      Roles:
+        - !Ref TaskExecutionRole
+
+  # IAM — TASK ROLE (app runtime: S3, DSQL, secrets)
+
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub iarsenic-${EnvType}-${AWS::Region}-task-role
+      Tags:
+        - Key: project
+          Value: iarsenic
+        - Key: owner
+          Value: Kane Swartz
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+
+  TaskPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub iarsenic-${EnvType}-task-policy
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - s3:DeleteObject
+              - s3:GetObject
+              - s3:ListBucket
+              - s3:PutObject
+            Resource:
+              - Fn::ImportValue: !Join [ ':', [ !Ref SharedStackName, IarsenicBucketArn ] ]
+              - !Join
+                - '/'
+                - - Fn::ImportValue: !Join [ ':', [ !Ref SharedStackName, IarsenicBucketArn ] ]
+                  - '*'
+          - Effect: Allow
+            Action:
+              - secretsmanager:GetSecretValue
+            Resource: '*'
+      Roles:
+        - !Ref TaskRole
+
+  # ECS TASK DEFINITION
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub iarsenic-${EnvType}
+      Tags:
+        - Key: project
+          Value: iarsenic
+        - Key: owner
+          Value: Kane Swartz
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: '256'
+      Memory: '512'
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: iarsenic
+          Image: !Sub
+            - '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${EcrName}:${EcrTag}'
+            - EcrName:
+                Fn::ImportValue: !Join [ ':', [ !Ref Cf1StackName, IarsenicEcrName ] ]
+          PortMappings:
+            - ContainerPort: 3000
+              Protocol: tcp
+          Environment:
+            - Name: NODE_ENV
+              Value: production
+            - Name: ENV
+              Value: !Ref EnvType
+            - Name: DB_HOST
+              Value: !GetAtt RdsInstance.Endpoint.Address
+            - Name: DB_NAME
+              Value: iarsenic
+            - Name: DB_USER
+              Value: iarsenic
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: BUCKET_NAME
+              Value:
+                Fn::ImportValue: !Join [ ':', [ !Ref SharedStackName, IarsenicBucketName ] ]
+            - Name: EMAIL_FROM
+              Value: iarsenic24@gmail.com
+            - Name: EMAIL_HOST
+              Value: smtp.gmail.com
+            - Name: EMAIL_PORT
+              Value: '587'
+            - Name: EMAIL_USER
+              Value: iarsenic24@gmail.com
+          Secrets:
+            - Name: DB_PASSWORD
+              ValueFrom: !Sub '${RdsMasterSecret}:password::'
+            - Name: EMAIL_PASSWORD
+              ValueFrom: !Ref EmailSecret
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref TaskLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: ecs
+
+  # RDS DATABASE
+
+  RdsMasterSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub iarsenic-${EnvType}-db-master
+      GenerateSecretString:
+        GenerateStringKey: password
+        SecretStringTemplate: '{"username": "iarsenic"}'
+        ExcludePunctuation: true
+        PasswordLength: 32
+      Tags:
+        - Key: project
+          Value: iarsenic
+        - Key: owner
+          Value: Kane Swartz
+
+  EmailSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub iarsenic-${EnvType}-email-password
+      SecretString: !Ref EmailPassword
+      Tags:
+        - Key: project
+          Value: iarsenic
+        - Key: owner
+          Value: Kane Swartz
+
+  RdsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub iarsenic-${EnvType}-rds-sg
+      GroupDescription: !Sub iArsenic ${EnvType} RDS - allow PostgreSQL
+      VpcId: !Ref VpcId
+      Tags:
+        - Key: project
+          Value: iarsenic
+        - Key: owner
+          Value: Kane Swartz
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: 0.0.0.0/0
+          Description: PostgreSQL
+
+  RdsSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub iarsenic-${EnvType}-subnet-group
+      DBSubnetGroupDescription: !Sub iArsenic ${EnvType} RDS subnet group
+      SubnetIds: !Split [",", !Ref SubnetIds]
+      Tags:
+        - Key: project
+          Value: iarsenic
+        - Key: owner
+          Value: Kane Swartz
+
+  RdsInstance:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceIdentifier: !Sub iarsenic-${EnvType}-db
+      DBInstanceClass: db.t3.micro
+      Engine: postgres
+      MasterUsername: iarsenic
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${RdsMasterSecret}:SecretString:password}}'
+      DBName: iarsenic
+      AllocatedStorage: '20'
+      StorageType: gp2
+      MultiAZ: false
+      PubliclyAccessible: true
+      VPCSecurityGroups:
+        - !Ref RdsSecurityGroup
+      DBSubnetGroupName: !Ref RdsSubnetGroup
+      DeletionProtection: false
+      BackupRetentionPeriod: 7
+      Tags:
+        - Key: project
+          Value: iarsenic
+        - Key: owner
+          Value: Kane Swartz
+
+  # SECURITY GROUPS
+
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub iarsenic-${EnvType}-alb-sg
+      GroupDescription: !Sub iArsenic ${EnvType} ALB - allow inbound HTTP and HTTPS
+      VpcId: !Ref VpcId
+      Tags:
+        - Key: project
+          Value: iarsenic
+        - Key: owner
+          Value: Kane Swartz
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS
+
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub iarsenic-${EnvType}-task-sg
+      GroupDescription: !Sub iArsenic ${EnvType} ECS tasks - allow inbound from ALB only
+      VpcId: !Ref VpcId
+      Tags:
+        - Key: project
+          Value: iarsenic
+        - Key: owner
+          Value: Kane Swartz
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3000
+          ToPort: 3000
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+          Description: Next.js app port from ALB
+
+  # APPLICATION LOAD BALANCER
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub iarsenic-${EnvType}-alb
+      Scheme: internet-facing
+      Tags:
+        - Key: project
+          Value: iarsenic
+        - Key: owner
+          Value: Kane Swartz
+      Type: application
+      Subnets: !Split [",", !Ref SubnetIds]
+      SecurityGroups:
+        - !Ref AlbSecurityGroup
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    DependsOn: LoadBalancer
+    Properties:
+      Name: !Sub iarsenic-${EnvType}-tg
+      VpcId: !Ref VpcId
+      Tags:
+        - Key: project
+          Value: iarsenic
+        - Key: owner
+          Value: Kane Swartz
+      Protocol: HTTP
+      Port: 3000
+      TargetType: ip
+      HealthCheckPath: /api/v1/healthcheck
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: redirect
+          RedirectConfig:
+            Protocol: HTTPS
+            Port: '443'
+            StatusCode: HTTP_301
+
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 443
+      Protocol: HTTPS
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  # ECS SERVICE
+
+  EcsService:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - HttpsListener
+      - TaskPolicy
+      - TaskExecutionPolicy
+    Properties:
+      ServiceName: !Sub iarsenic-${EnvType}-service
+      Cluster: !Ref EcsCluster
+      Tags:
+        - Key: project
+          Value: iarsenic
+        - Key: owner
+          Value: Kane Swartz
+      PropagateTags: SERVICE
+      EnableECSManagedTags: true
+      TaskDefinition: !Ref TaskDefinition
+      DesiredCount: 2
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: !Split [",", !Ref SubnetIds]
+          SecurityGroups:
+            - !Ref TaskSecurityGroup
+      LoadBalancers:
+        - ContainerName: iarsenic
+          ContainerPort: 3000
+          TargetGroupArn: !Ref TargetGroup
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 50
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+
+Outputs:
+  LoadBalancerDnsName:
+    Description: "DNS name of the application load balancer"
+    Value: !GetAtt LoadBalancer.DNSName
+    Export:
+      Name: !Join [ ":", [ !Ref AWS::StackName, LoadBalancerDnsName ] ]
+
+  EcsClusterName:
+    Description: "Name of the ECS cluster"
+    Value: !Ref EcsCluster
+    Export:
+      Name: !Join [ ":", [ !Ref AWS::StackName, EcsClusterName ] ]
+
+  EcsServiceName:
+    Description: "Name of the ECS service"
+    Value: !GetAtt EcsService.Name
+    Export:
+      Name: !Join [ ":", [ !Ref AWS::StackName, EcsServiceName ] ]
+
+  RdsEndpoint:
+    Description: "RDS PostgreSQL endpoint"
+    Value: !GetAtt RdsInstance.Endpoint.Address
+    Export:
+      Name: !Join [ ":", [ !Ref AWS::StackName, RdsEndpoint ] ]
